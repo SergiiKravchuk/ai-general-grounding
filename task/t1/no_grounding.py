@@ -1,8 +1,11 @@
 import asyncio
-from typing import Any
-from langchain.schema import SystemMessage, HumanMessage
+from typing import Any, List, Coroutine
+from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_openai import ChatOpenAI
 from pydantic import SecretStr
+
+from colorama import Fore, Style
+
 from task._constants import OPENAI_API_KEY
 from task.user_client import UserClient
 
@@ -54,62 +57,77 @@ class TokenTracker:
             'batch_tokens': self.batch_tokens
         }
 
-#TODO:
-# 1. Create ChatOpenAI client
-#    hint: api_version set as empty string if you gen an error that indicated that api_version cannot be None
-# 2. Create TokenTracker
 
-def join_context(context: list[dict[str, Any]]) -> str:
-    #TODO:
-    # You cannot pass raw JSON with user data to LLM (" sign), collect it in just simple string or markdown.
-    # You need to collect it in such way:
-    # User:
-    #   name: John
-    #   surname: Doe
-    #   ...
-    raise NotImplementedError
+chat_client = ChatOpenAI(model='gpt-4o-mini', api_key=SecretStr(OPENAI_API_KEY))
+token_tracker = TokenTracker()
+
+
+def join_context(context: list[dict[str, Any]], header: str, level: int = 1) -> str:
+    lines = []
+    indent = '\t' * level
+
+    for index, data in enumerate(context):
+        lines.append(f"{header} {index + 1}:\n")
+        for key, value in data.items():
+            if isinstance(value, dict):
+                lines.append(f"{indent}{join_context([value], key, level=level + 1)}")
+            elif isinstance(value, list):
+                lines.append(f"{indent}{key}: {",".join(value)}\n")
+            else:
+                lines.append(f"{indent}{key}: {value}\n")
+
+    return "".join(lines)
 
 
 async def generate_response(system_prompt: str, user_message: str) -> str:
     print("Processing...")
-    #TODO:
-    # 1. Create messages array with system prompt and user message
-    # 2. Generate response (use `ainvoke`, don't forget to `await` the response)
-    # 3. Get usage (hint, usage can be found in response metadata (its dict) and has name 'token_usage', that is also
-    #    dict and there you need to get 'total_tokens')
-    # 4. Add tokens to `token_tracker`
-    # 5. Print response content and `total_tokens`
-    # 5. return response content
-    raise NotImplementedError
+
+    response = await chat_client.ainvoke(input=[SystemMessage(system_prompt), HumanMessage(user_message)])
+
+    total_tokens = response.response_metadata.get("token_usage", {}).get("total_tokens", 0)
+    token_tracker.add_tokens(tokens=total_tokens)
+    print(f"DEBUG: Got intermediate response (tokens={total_tokens}): {response.content}")
+
+    return response.content
 
 
 async def main():
     print("Query samples:")
     print(" - Do we have someone with name John that loves traveling?")
 
-    user_question = input("> ").strip()
+    user_client = UserClient()
+    batch_size = 100
+
+    # user_question = input("> ").strip()
+    user_question = "Do we have someone with name John that loves traveling?"
     if user_question:
         print("\n--- Searching user database ---")
+        available_users = user_client.get_all_users()
+        batched_users = [available_users[i:i + batch_size] for i in range(0, len(available_users), batch_size)]
 
-        #TODO:
-        # 1. Get all users (use UserClient)
-        # 2. Split all users on batches (100 users in 1 batch). We need it since LLMs have its limited context window
-        # 3. Prepare tasks for async run of response generation for users batches:
-        #       - create array tasks
-        #       - iterate through `user_batches` and call `generate_response` with these params:
-        #           - BATCH_SYSTEM_PROMPT (system prompt)
-        #           - User prompt, you need to format USER_PROMPT with context from user batch and user question
-        # 4. Run task asynchronously, use method `gather` form `asyncio`
-        # 5. Filter results on 'NO_MATCHES_FOUND' (see instructions for BATCH_SYSTEM_PROMPT)
-        # 5. If results after filtration are present:
-        #       - combine filtered results with "\n\n" spliterator
-        #       - generate response with such params:
-        #           - FINAL_SYSTEM_PROMPT (system prompt)
-        #           - User prompt: you need to make augmentation of retrieved result and user question
-        # 6. Otherwise prin the info that `No users found matching`
-        # 7. In the end print info about usage, you will be impressed of how many tokens you have used. (imagine if we have 10k or 100k users 😅)
-    raise NotImplementedError
+        tasks: list[Coroutine[Any, Any, str]] = []
+        for batch in batched_users:
+            context = join_context(batch, "User")
+            message = USER_PROMPT.format(context=context, query=user_question)
+            tasks.append(generate_response(BATCH_SYSTEM_PROMPT, message))
 
+        all_responses = await asyncio.gather(*tasks)
+
+        responses = [response for response in all_responses if response != 'NO_MATCHES_FOUND']
+
+        if responses:
+            result_request_context = "\n\n".join(responses)
+            result_request_message = USER_PROMPT.format(context=result_request_context, query=user_question)
+            final_response = await generate_response(FINAL_SYSTEM_PROMPT, result_request_message)
+            print(f"{Style.RESET_ALL}{Fore.CYAN}{Style.BRIGHT}Assistant > "
+                  f"{Style.RESET_ALL}{Fore.GREEN}{Style.BRIGHT}{final_response}")
+
+        else:
+            print(f"{Style.RESET_ALL}{Fore.CYAN}{Style.BRIGHT}Assistant > "
+                  f"{Style.RESET_ALL}{Fore.GREEN}{Style.BRIGHT}No users found matching")
+
+        print("=" * 100)
+        print(token_tracker.get_summary())
 
 if __name__ == "__main__":
     asyncio.run(main())
