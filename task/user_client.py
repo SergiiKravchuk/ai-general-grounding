@@ -1,3 +1,4 @@
+import json
 from typing import Any, Optional
 
 import requests
@@ -19,7 +20,7 @@ class UserClient:
 
         raise Exception(f"HTTP {response.status_code}: {response.text}")
 
-    async def get_user(self, id: int) -> dict[str, Any] | None:
+    async def aget_user(self, id: int) -> dict[str, Any] | None:
         headers = {"Content-Type": "application/json"}
 
         response = requests.get(url=f"{USER_SERVICE_ENDPOINT}/v1/users/{id}", headers=headers)
@@ -32,6 +33,35 @@ class UserClient:
             return None
 
         raise Exception(f"HTTP {response.status_code}: {response.text}")
+
+    def get_user(self, id: int) -> dict[str, Any] | None:
+        headers = {"Content-Type": "application/json"}
+
+        response = requests.get(url=f"{USER_SERVICE_ENDPOINT}/v1/users/{id}", headers=headers)
+
+        if response.status_code == 200:
+            data = response.json()
+            return data
+        elif response.status_code == 404:
+            print(f"User not found for ID={id}")
+            return None
+
+        raise Exception(f"HTTP {response.status_code}: {response.text}")
+
+    def delete_user(self, id: int):
+        response = requests.delete(url=f"{USER_SERVICE_ENDPOINT}/v1/users/{id}")
+        if response.status_code != 204:
+            raise Exception(f"HTTP {response.status_code}: {response.text}")
+
+
+    def add_user(self, user_data: dict[str, Any]):
+        headers = {"Content-Type": "application/json"}
+
+        response = requests.post(url=f"{USER_SERVICE_ENDPOINT}/v1/users", headers=headers, json=user_data)
+        if response.status_code != 201:
+            raise Exception(f"HTTP {response.status_code}: {response.text}")
+
+
 
     def search_users(
             self,

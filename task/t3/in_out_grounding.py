@@ -1,4 +1,5 @@
 import asyncio
+import json
 from typing import Any, Optional, List
 
 from langchain_chroma import Chroma
@@ -11,14 +12,6 @@ from pydantic import SecretStr, BaseModel, Field
 from task._constants import OPENAI_API_KEY
 from task.user_client import UserClient
 from colorama import Fore, Style
-
-# extra for initial (simple) setup
-from langchain_core.vectorstores import VectorStore
-from langchain_community.vectorstores import FAISS
-from functools import reduce
-import os
-
-
 
 #TODO: Info about app:
 # HOBBIES SEARCHING WIZARD
@@ -61,14 +54,6 @@ import os
 # TASK:
 # Implement such application as described on the `flow.png` with adaptive vector based grounding and 'lite' version of
 # output grounding (verification that such user exist and fetch full user info)
-
-
-
-# TODO NOTES:
-#  - DB stores only user id and about data
-#  - Only user id and about data is passed to LLM as a RAG Context
-#  - LLM is instructed to return only user IDs whose about section complies to user query
-#  - LangChain(for Chroma DB) get methods can return only IDs of all documents (set include = None)
 
 
 SYSTEM_PROMPT = """You are a hobbies search wizard that finds the best partner matches for user's hobbies.
@@ -115,7 +100,6 @@ Result:
 {format_instructions}
 """
 
-
 USER_PROMPT = """
 ## RAG CONTEXT:
 {context}
@@ -127,7 +111,8 @@ USER_PROMPT = """
 
 
 class HobbyReport(BaseModel):
-    content: dict[str, list[int]] = Field(description="Hobby name to list of partner IDs who are interested in that hobby")
+    content: dict[str, list[int]] = Field(
+        description="Hobby name to list of partner IDs who are interested in that hobby")
 
 
 def slim_user(user: dict[str, Any], attributes_to_keep=None) -> dict[str, Any]:
@@ -158,52 +143,61 @@ def flatten_item(item: dict[str, Any], header: str, level: int = 1):
 
 class HobbiesWizard:
     def __init__(self, embeddings: OpenAIEmbeddings, llm_client: ChatOpenAI):
-        self.embedding_index_path = "embeddings_index"
+        self.embedding_index_path = "./chroma_langchain_db"
         self.llm_client = llm_client
         self.embeddings = embeddings
         self.user_client = UserClient()
-        self.vectorstore: VectorStore | None = None
+        self.vectorstore = Chroma(
+            collection_name="user_descriptions",
+            embedding_function=self.embeddings,
+            # persist_directory=self.embedding_index_path,
+        )
 
     async def __aenter__(self):
-        if os.path.isdir(self.embedding_index_path):
-            print("✅ Vectorstore is ready.")
-            self.vectorstore = FAISS.load_local(folder_path=self.embedding_index_path, embeddings=self.embeddings,
-                                                allow_dangerous_deserialization=True)
-            return self
-
-        print("🔎 Loading all users...")
-
-        all_users = self.user_client.get_all_users()
-        slim_users = [slim_user(user) for user in all_users]
-
-        documents = [Document(page_content=format_user_document(user), id=user["id"]) for user in slim_users]
-        self.vectorstore = await self._create_vectorstore_with_batching(documents)
-
-        print("✅ Vectorstore is ready.")
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         pass
 
-    @staticmethod
-    def _merge(store_a: FAISS, store_b: FAISS):
-        store_a.merge_from(store_b)
-        return store_a
-
-    async def _create_vectorstore_with_batching(self, documents: list[Document], batch_size: int = 100):
+    async def populate_vectorstore_with_batching(self, documents: list[Document], batch_size: int = 100):
         batched_documents = [documents[i:i + batch_size] for i in range(0, len(documents), batch_size)]
-        tasks = [FAISS.afrom_documents(batch, self.embeddings) for batch in batched_documents]
+        tasks = [self.vectorstore.aadd_documents(batch) for batch in batched_documents]
 
-        intermediate_storages = await asyncio.gather(*tasks)
+        await asyncio.gather(*tasks)
 
-        final_vectorstore = reduce(self._merge, intermediate_storages)
-        final_vectorstore.save_local(folder_path=self.embedding_index_path)
+    async def refresh_user_data(self):
+        print("🔎 Loading all users...")
 
-        return final_vectorstore
+        all_users = self.user_client.get_all_users()
+        slim_users = [slim_user(user) for user in all_users]
 
-    async def retrieve_context(self, query: str, k: int = 10, score: float = 0.1) -> str:
-        # TODO: add step with vector store update (add new, remove old users)
-        relevant_documents = self.vectorstore.similarity_search_with_relevance_scores(query, k, score_threshold=score)
+        stored_ids = self.vectorstore.get(include=None)["ids"]
+
+        if not stored_ids:
+            documents = [Document(page_content=format_user_document(user), id=user["id"]) for user in slim_users]
+            await self.populate_vectorstore_with_batching(documents)
+        else:
+            new_user_ids = [str(user["id"]) for user in slim_users]
+
+            removed_ids = list(set(stored_ids) - set(new_user_ids))
+            if removed_ids:
+                print(f"➖Removing user data from vector store for IDs={removed_ids}")
+                self.vectorstore.delete(removed_ids)
+
+            added_ids = list(set(new_user_ids) - set(stored_ids))
+            if added_ids:
+                print(f"➕Adding new user data to vector store with IDs={added_ids}")
+                new_added_documents = [Document(page_content=format_user_document(user), id=user["id"])
+                                       for user in slim_users if user["id"] in added_ids]
+                await self.populate_vectorstore_with_batching(new_added_documents)
+
+        print("✅ Vectorstore is ready.")
+        return self.vectorstore
+
+    async def retrieve_context(self, query: str, k: int = 5, score: float = 0.1) -> str:
+        vectorstore = await self.refresh_user_data()
+
+        relevant_documents = vectorstore.similarity_search_with_relevance_scores(query, k, score_threshold=score)
 
         context_parts = []
         for document, relevance_score in relevant_documents:
@@ -230,13 +224,17 @@ class HobbiesWizard:
         chain = prompt_template | self.llm_client | parser
         hobby_report: HobbyReport = chain.invoke({})
 
+        unmatched = hobby_report.content.pop("unmatched", [])
+        print(f"📄 Raw Hobby Report:\n{json.dumps(hobby_report.content, indent=4)}")
+        print(f"🥥 Unmatched but relevant users:\n{unmatched}")
         return await self.enrich_report(hobby_report)
 
     # Aka output grounding
     async def enrich_report(self, report: HobbyReport):
         user_ids = {uid for ids in report.content.values() for uid in ids}  # Set comprehension
 
-        results = await asyncio.gather(*(self.user_client.get_user(uid) for uid in user_ids))  # Generator comprehension (within gather)
+        results = await asyncio.gather(
+            *(self.user_client.aget_user(uid) for uid in user_ids))  # Generator comprehension (within gather)
         user_data = {uid: data for uid, data in zip(user_ids, results)}
 
         enriched = {
@@ -247,21 +245,20 @@ class HobbiesWizard:
         return enriched
 
 
-async def test(rag: HobbiesWizard):
-    llm_output_string = """{
-      "content": {
-        "rock climbing": [1, 2, 10, 1200],
-        "hiking": [11, 21],
-        "camping": [10]
-      }
-    }
-    """
-    parser = PydanticOutputParser(pydantic_object=HobbyReport)
+counter = 10
 
-    hobby_report = parser.parse(llm_output_string)
 
-    report = await rag.enrich_report(hobby_report)
-    print(report)
+def simulate_user_change(user_client: UserClient):
+    global counter
+    for id in range(counter, counter + 5):
+        # user = user_client.get_user(id)
+        user_client.delete_user(id)
+
+        # Does not work, existing user data doesn't conform fields format, so they can be reused.
+        # attr_filter = ['id', 'about_me', 'created_at']
+        # filtered_user = {key: value for key, value in user.items() if key not in attr_filter}
+        # user_client.add_user(user)
+    counter += 5
 
 
 async def main():
@@ -294,6 +291,7 @@ async def main():
                       f"{Style.RESET_ALL}{Fore.GREEN}{Style.BRIGHT}Cannot find, please try to provide more details or "
                       f"make the query more specific"
                       f"{Style.RESET_ALL}")
+            simulate_user_change(rag.user_client)
 
 
 asyncio.run(main())
