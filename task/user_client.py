@@ -19,7 +19,7 @@ class UserClient:
 
         raise Exception(f"HTTP {response.status_code}: {response.text}")
 
-    async def get_user(self, id: int) -> dict[str, Any]:
+    async def get_user(self, id: int) -> dict[str, Any] | None:
         headers = {"Content-Type": "application/json"}
 
         response = requests.get(url=f"{USER_SERVICE_ENDPOINT}/v1/users/{id}", headers=headers)
@@ -27,6 +27,9 @@ class UserClient:
         if response.status_code == 200:
             data = response.json()
             return data
+        elif response.status_code == 404:
+            print(f"User not found for ID={id}")
+            return None
 
         raise Exception(f"HTTP {response.status_code}: {response.text}")
 
